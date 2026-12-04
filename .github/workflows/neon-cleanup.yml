@@ -1,0 +1,116 @@
+name: Neon preview cleanup
+
+on:
+  pull_request:
+    types: [closed]
+
+# This job only calls the Neon API. It does not checkout the repo or
+# write to GitHub, so it needs no token permissions.
+permissions: {}
+
+jobs:
+  delete-preview-branch:
+    # Fork PRs do not receive repo secrets; skip instead of failing.
+    if: github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-latest
+    steps:
+      - name: Delete Neon preview branch
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_PROJECT_ID: dawn-tooth-89916086
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import sys
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          API = "https://console.neon.tech/api/v2"
+          PROJECT = os.environ.get("NEON_PROJECT_ID", "").strip()
+          KEY = os.environ.get("NEON_API_KEY", "")
+          HEAD_REF = os.environ.get("HEAD_REF", "")
+
+          def log(msg: str) -> None:
+              print(msg, flush=True)
+
+          def fail(msg: str) -> None:
+              log(msg)
+              sys.exit(1)
+
+          if not KEY:
+              log("NEON_API_KEY is not available; nothing to delete.")
+              sys.exit(0)
+
+          if not PROJECT:
+              fail("NEON_PROJECT_ID is missing.")
+
+          if not HEAD_REF or HEAD_REF != HEAD_REF.strip() or "\n" in HEAD_REF or "\r" in HEAD_REF:
+              log("Missing or invalid pull request head ref; nothing to delete.")
+              sys.exit(0)
+
+          if HEAD_REF.startswith(("-", "/")) or ".." in HEAD_REF:
+              log("Refusing unusual head ref; nothing to delete.")
+              sys.exit(0)
+
+          name = f"preview/{HEAD_REF}"
+          if name == "main" or not name.startswith("preview/") or name == "preview/":
+              log("Refusing to delete a non-preview or protected branch name.")
+              sys.exit(0)
+
+          def request(method: str, path: str, query=None):
+              url = API + path
+              if query:
+                  url += "?" + urllib.parse.urlencode(query)
+              req = urllib.request.Request(
+                  url,
+                  method=method,
+                  headers={
+                      "Authorization": f"Bearer {KEY}",
+                      "Accept": "application/json",
+                  },
+              )
+              try:
+                  with urllib.request.urlopen(req, timeout=60) as response:
+                      body = response.read()
+                      return response.status, json.loads(body) if body else {}
+              except urllib.error.HTTPError as exc:
+                  raw = exc.read().decode("utf-8", "replace").replace(KEY, "<redacted>")
+                  try:
+                      parsed = json.loads(raw)
+                  except json.JSONDecodeError:
+                      parsed = {"message": raw[:300]}
+                  return exc.code, parsed
+
+          status, data = request("GET", f"/projects/{PROJECT}/branches", {"search": name})
+          if status != 200:
+              message = data.get("message", data) if isinstance(data, dict) else data
+              fail(f"Failed to list branches (HTTP {status}): {message}")
+
+          matches = [branch for branch in data.get("branches") or [] if branch.get("name") == name]
+          if not matches:
+              log(f"No Neon branch named {name}; nothing to delete.")
+              sys.exit(0)
+          if len(matches) != 1:
+              fail(f"Unexpected multiple branches named {name}; refusing to delete.")
+
+          branch = matches[0]
+          branch_id = branch.get("id")
+          if not branch_id:
+              fail("Branch record is missing an id; refusing to delete.")
+          if branch.get("default") or branch.get("primary") or branch.get("name") == "main":
+              log(f"Refusing to delete protected branch {branch.get('name')} ({branch_id}).")
+              sys.exit(0)
+
+          status, data = request("DELETE", f"/projects/{PROJECT}/branches/{branch_id}")
+          if status in (200, 202, 204):
+              log(f"Deleted Neon branch {name} ({branch_id}).")
+              sys.exit(0)
+          if status == 404:
+              log(f"Neon branch {name} already gone.")
+              sys.exit(0)
+          message = data.get("message", data) if isinstance(data, dict) else data
+          fail(f"Failed to delete {name} ({branch_id}) HTTP {status}: {message}")
+          PY
