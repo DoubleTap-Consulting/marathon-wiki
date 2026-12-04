@@ -440,3 +440,5 @@ Phase 6 prepares the public reader for traffic-driven launch:
 Target: AI-authored Marathon-specific coverage, clear `Last AI update`
 provenance, community notes, clean UX, ISR performance, light ad monetization,
 and a public reader ready to pursue 30k+ monthly pageviews.
+
+<!-- forge/neon-cleanup-test: throwaway proof that PR close deletes the Neon preview branch. Do not merge. -->
