@@ -71,6 +71,8 @@ export async function runSourceRefetchCron(input: {
   refetch?: typeof refetchSources;
   checkFeed?: typeof checkBungieNewsFeed;
   tenants?: CronTenant[];
+  /** Called after each tenant is checked, even when nothing was queued, so ISR can refresh /{tenant} and categories. */
+  revalidate?: (tenantSlug: string) => void | Promise<void>;
 }): Promise<{ ok: boolean; summary: SourceRefetchCronSummary }> {
   const env = input.env ?? process.env;
   const log = input.log ?? ((line: string) => console.log(line));
@@ -114,6 +116,7 @@ export async function runSourceRefetchCron(input: {
         feedNewPosts: feed ? (feed.ok ? feed.newPosts.length : 0) : null,
         feedOk: feed ? feed.ok : null,
       });
+      await input.revalidate?.(tenant.slug);
     }
     const summary = buildSummary(rows);
     log(formatSourceRefetchCronLog(summary));
