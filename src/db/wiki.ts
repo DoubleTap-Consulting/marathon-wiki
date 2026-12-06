@@ -456,18 +456,41 @@ export async function listRecentWikiChanges(tenantId: string, db: WikiDatabase =
     .execute();
 }
 
-/** The latest retrieval date across the given pages' sources (all published pages when omitted). */
+/**
+ * The latest time any of these sources was read: snapshot retrieved_at and metadata.httpCheckedAt,
+ * the same inputs article freshness uses via listSourceCheckTimes. When pageIds is omitted, keys
+ * cited on published pages count (home). When it is set, only keys cited on those pages count.
+ * In both cases snapshot rows for those keys are included.
+ */
 export async function getLatestSourceCheck(tenantId: string, db: WikiDatabase = getDb(), pageIds?: string[]): Promise<Date | null> {
   if (pageIds && pageIds.length === 0) return null;
-  let query = db
-    .selectFrom("wiki_sources as source")
-    .innerJoin("wiki_pages as page", (join) => join.onRef("page.id", "=", "source.page_id").onRef("page.tenant_id", "=", "source.tenant_id"))
-    .select(sql<Date | null>`max(source.retrieved_at)`.as("latest"))
-    .where("source.tenant_id", "=", tenantId)
-    .where("page.status", "=", "published");
-  if (pageIds) query = query.where("page.id", "in", pageIds);
+  let keyQuery = db.selectFrom("wiki_sources").select("wiki_sources.source_key").where("wiki_sources.tenant_id", "=", tenantId);
+  if (pageIds) {
+    keyQuery = keyQuery.where("wiki_sources.page_id", "in", pageIds);
+  } else {
+    keyQuery = keyQuery
+      .innerJoin("wiki_pages as page", (join) => join.onRef("page.id", "=", "wiki_sources.page_id").onRef("page.tenant_id", "=", "wiki_sources.tenant_id"))
+      .where("page.status", "=", "published");
+  }
+  const cited = await keyQuery.execute();
+  const sourceKeys = [...new Set(cited.flatMap((row) => (row.source_key ? [row.source_key] : [])))];
+  if (sourceKeys.length === 0) return null;
+  const query = db
+    .selectFrom("wiki_sources")
+    .select([
+      sql<Date | null>`max(retrieved_at at time zone 'UTC')`.as("latestRetrieved"),
+      sql<Date | null>`max((metadata->>'httpCheckedAt')::timestamptz)`.as("latestChecked"),
+    ])
+    .where("tenant_id", "=", tenantId)
+    .where("source_key", "in", sourceKeys);
   const row = await query.executeTakeFirst();
-  return row?.latest ? new Date(row.latest) : null;
+  const times = [row?.latestRetrieved, row?.latestChecked].flatMap((value) => {
+    if (!value) return [];
+    const time = new Date(value).getTime();
+    return Number.isFinite(time) ? [time] : [];
+  });
+  if (times.length === 0) return null;
+  return new Date(Math.max(...times));
 }
 
 /** Everything the search index needs for each published page: body for headings, first category, tags. */

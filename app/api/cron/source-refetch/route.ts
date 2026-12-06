@@ -1,3 +1,4 @@
+import { revalidatePath } from "next/cache";
 import { NextResponse } from "next/server";
 
 import { isAiRefreshCronRequestAuthorized, unauthorizedCronResponse } from "@/src/ai/wiki-refresh-cron";
@@ -16,6 +17,14 @@ export async function GET(request: Request) {
   if (!isAiRefreshCronRequestAuthorized(request, process.env, "sourceRefetch")) {
     return unauthorizedCronResponse();
   }
-  const { ok, summary } = await runSourceRefetchCron({ db: getDb() });
+  const { ok, summary } = await runSourceRefetchCron({
+    db: getDb(),
+    revalidate: (slug) => {
+      // Home, the page index, and every category — even when nothing was queued.
+      revalidatePath(`/${slug}`);
+      revalidatePath(`/${slug}/pages`);
+      revalidatePath(`/${slug}/categories`, "layout");
+    },
+  });
   return NextResponse.json({ ok, summary }, { status: ok ? 200 : 500 });
 }

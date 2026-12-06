@@ -96,6 +96,28 @@ describe("runSourceRefetchCron", () => {
     expect(seen).toEqual(["tenant-marathon"]);
     expect(summary.tenants.map((row) => row.slug)).toEqual(["marathon"]);
   });
+
+  it("revalidates each checked tenant even when nothing was queued", async () => {
+    const revalidated: string[] = [];
+    await runSourceRefetchCron({
+      db: {} as never,
+      env: { VERCEL_ENV: "preview" },
+      tenants,
+      log: () => undefined,
+      refetch: async (input) => ({
+        results: [
+          { sourceKey: "ok", outcome: "unchanged" },
+          { sourceKey: "blocked", outcome: "failed", reason: "HTTP 403" },
+        ],
+        queued: [],
+      }),
+      checkFeed: async () => ({ ok: true, newPosts: [] }),
+      revalidate: (slug) => {
+        revalidated.push(slug);
+      },
+    });
+    expect(revalidated).toEqual(["marathon", "gta6"]);
+  });
 });
 
 

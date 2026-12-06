@@ -8,7 +8,8 @@ try {
 
 import { loadRenderedSnapshots, upsertRenderedSnapshots } from "./editor-store";
 import type { PageSpec, SourceRecord } from "./pipeline";
-import { checkBungieNewsFeed, extractReadableText, manualSources, parseRssItems, refetchPlan, refetchSources, uncoveredFeedPosts } from "./source-refetch";
+import gta6Sources from "@/content/gta6/sources.json";
+import { checkBungieNewsFeed, classifyFetchFailure, extractReadableText, extractSourceText, extractStructuredText, manualSources, parseRssItems, refetchPlan, refetchSources, uncoveredFeedPosts } from "./source-refetch";
 import { getDb } from "@/src/db/client";
 import { listSourceCheckTimes } from "@/src/db/wiki";
 
@@ -23,6 +24,35 @@ describe("refetchPlan", () => {
     expect(refetchPlan({ url: "https://www.pcgamer.com/games/fps/marathon-review/" })).toEqual({ method: "http" });
     expect(refetchPlan({ url: "https://www.marathonthegame.com/" })).toEqual({ method: "http" });
   });
+
+  it("marks GTA 6 hosts that cannot be read over plain HTTP as manual, and fetches short official marketing pages with a lower floor", () => {
+    expect(refetchPlan({ url: "https://www.rockstargames.com/newswire/article/ak3ak31a49a221/grand-theft-auto-vi-is-now-set-to-launch-november-19-2026" }).method).toBe("manual");
+    expect(refetchPlan({ url: "https://support.rockstargames.com/articles/4QfG4FmZCf5W1gS8jy4UVT/grand-theft-auto-vi-platform-editions-and-versions" }).method).toBe("manual");
+    expect(refetchPlan({ url: "https://taketwointeractivesoftwareinc.gcs-web.com/news-releases/news-release-details/rockstar-games-announces-pre-orders-grand-theft-auto-vi" }).method).toBe("manual");
+    expect(refetchPlan({ url: "https://www.gamespot.com/articles/gta-6-pc-release-date-estimate-rumors-and-news/" }).method).toBe("manual");
+    expect(refetchPlan({ url: "https://www.netflix.com/tudum/articles/grand-theft-auto-6-extended-first-look" }).method).toBe("manual");
+    expect(refetchPlan({ url: "https://www.rockstargames.com/VI/pre-load-now" })).toEqual({ method: "http", minTextChars: 200 });
+    expect(refetchPlan({ url: "https://www.rockstargames.com/VI/launch-trailer" })).toEqual({ method: "http", minTextChars: 200 });
+    expect(refetchPlan({ url: "https://www.rockstargames.com/VI/" })).toEqual({ method: "http" });
+    expect(refetchPlan({ url: "https://www.playstation.com/en-us/games/grand-theft-auto-vi/" })).toEqual({ method: "http" });
+  });
+
+  it("does not count unfetchable GTA 6 sources as HTTP work, and leaves the Marathon manual list unchanged", () => {
+    const gta6Manual = manualSources(gta6Sources as SourceRecord[]);
+    expect(gta6Manual.length).toBe(22);
+    expect(gta6Manual.every(({ source }) => refetchPlan(source).method === "manual")).toBe(true);
+    expect(manualSources().length).toBe(17);
+  });
+});
+
+describe("classifyFetchFailure", () => {
+  it("maps fetch errors to a class, never keeping the raw message", () => {
+    expect(classifyFetchFailure("HTTP 403")).toBe("http_forbidden");
+    expect(classifyFetchFailure("HTTP 500")).toBe("http_error");
+    expect(classifyFetchFailure("only 12 characters of text (an app shell or a bot check)")).toBe("app_shell");
+    expect(classifyFetchFailure("The operation was aborted due to timeout")).toBe("timeout");
+    expect(classifyFetchFailure("Failed to fetch https://example.test/secret")).toBe("fetch_failed");
+  });
 });
 
 describe("extractReadableText", () => {
@@ -35,6 +65,28 @@ describe("extractReadableText", () => {
 
   it("decodes entities", () => {
     expect(extractReadableText("<article><p>Marathon&#8217;s &amp; Bungie&rsquo;s</p></article>")).toBe("Marathon\u2019s & Bungie\u2019s");
+  });
+});
+
+describe("extractStructuredText", () => {
+  it("reads product copy from JSON-LD and Next.js payloads when the HTML article is an app shell", () => {
+    const description = "Jason and Lucia have always known the deck is stacked against them. " + "Vice City is the setting of Grand Theft Auto VI. ".repeat(16);
+    const html = `<html><body><div id=root></div>
+      <script type="application/ld+json">{"@type":"VideoGame","name":"Grand Theft Auto VI","description":"${description}"}</script>
+      </body></html>`;
+    expect(extractReadableText(html).length).toBeLessThan(40);
+    expect(extractStructuredText(html)).toContain("Jason and Lucia have always known the deck is stacked against them.");
+    expect(extractSourceText(html).length).toBeGreaterThan(800);
+  });
+
+  it("does not replace a long visible article with structured chrome, and ignores image URLs", () => {
+    const article = page(paragraph("The M77 uses Light Rounds."));
+    const withChrome = article.replace(
+      "</body>",
+      `<script type="application/ld+json">{"description":"https://image.example.test/cover.png","name":"unused chrome"}</script></body>`,
+    );
+    expect(extractSourceText(withChrome)).toBe(extractReadableText(withChrome));
+    expect(extractStructuredText(withChrome)).not.toContain("https://image.example.test/cover.png");
   });
 });
 
@@ -136,6 +188,11 @@ describe.sequential("refetchSources on a throwaway wiki", () => {
     expect(requested.some((url) => url.includes("/7/en/News"))).toBe(false);
     const [snapshot] = await loadRenderedSnapshots(tenantId, db);
     expect(snapshot.text).toBe("Rendered guide text with widgets.");
+    const failure = await db.selectFrom("wiki_sources").select(["retrieved_at", "context_text", "metadata"]).where("id", "=", `snap_${tenantId}_shell-page`).executeTakeFirst();
+    expect(failure?.retrieved_at).toBeNull();
+    expect(failure?.context_text).toBeNull();
+    expect(failure?.metadata).toEqual(expect.objectContaining({ lastFailureClass: "app_shell", lastFailedAt: now.toISOString() }));
+    expect(JSON.stringify(failure?.metadata)).not.toMatch(/characters of text/);
   });
 
   it("only records the check time when the page has not changed", async () => {
@@ -161,6 +218,31 @@ describe.sequential("refetchSources on a throwaway wiki", () => {
     expect(again.queued).toEqual([]);
     const items = await db.selectFrom("ai_refresh_queue_items").select(["target_slug"]).where("tenant_id", "=", tenantId).execute();
     expect(items).toEqual([{ target_slug: "weapons-drill" }]);
+  });
+
+  it("stores the first successful text as new after a previous failed check, and does not queue", async () => {
+    const later = new Date("2031-02-03T08:00:00.000Z");
+    const blocked = source("once-blocked", "https://guides.example.test/once-blocked");
+    const first = await refetchSources({ tenantId, sources: [blocked], specs, fetchImpl: (async () => new Response("nope", { status: 403 })) as typeof fetch, now }, db);
+    expect(first.results).toEqual([{ sourceKey: "once-blocked", outcome: "failed", reason: "HTTP 403" }]);
+    expect(first.queued).toEqual([]);
+
+    const html = page(paragraph("The M77 uses Light Rounds."));
+    const second = await refetchSources({
+      tenantId,
+      sources: [blocked],
+      specs,
+      fetchImpl: (async () => new Response(html, { status: 200 })) as typeof fetch,
+      now: later,
+    }, db);
+    expect(second.results).toEqual([{ sourceKey: "once-blocked", outcome: "new" }]);
+    expect(second.queued).toEqual([]);
+    const snapshots = await loadRenderedSnapshots(tenantId, db);
+    const stored = snapshots.find((snapshot) => snapshot.sourceKey === "once-blocked");
+    expect(stored?.text).toContain("The M77 uses Light Rounds.");
+    const row = await db.selectFrom("wiki_sources").select(["retrieved_at", "metadata"]).where("id", "=", `snap_${tenantId}_once-blocked`).executeTakeFirst();
+    expect(row?.retrieved_at).toEqual(later);
+    expect((row?.metadata as { lastFailureClass?: string } | null)?.lastFailureClass).toBeUndefined();
   });
 
   it("lists official posts no source covers, skipping Destiny posts, and reports each once", async () => {
